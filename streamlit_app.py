@@ -6,11 +6,16 @@
 import asyncio
 import base64
 import csv
+import hashlib
+import hmac
 import io
 import os
 import random
 import re
+import struct
 import tempfile
+import time
+import zipfile
 
 import requests
 import streamlit as st
@@ -351,7 +356,7 @@ def page_quiz(words):
             if p:
                 st.audio(p, autoplay=True)
         else:
-            st.error(f"❌ 정답은 **{item['answer']}** 이에요")
+            st.error(f"❌ 정답: **{item['answer']}**")
         if not ok:
             play(w["en"], autoplay=True)
         if st.button("다음 문제 ▶", type="primary", use_container_width=True):
@@ -393,7 +398,13 @@ def gh(path, method="GET", **kw):
 
 
 def commit_files(files: dict, message: str):
-    """여러 파일(경로→bytes)을 GitHub에 '한 번의 커밋'으로 반영"""
+    """여러 파일(경로→bytes)을 GitHub에 '한 번의 커밋'으로 반영.
+    같은 내용을 1분 안에 또 저장하면(버튼 연속 누름) 커밋을 다시 만들지 않음"""
+    digest = hashlib.sha256(
+        b"".join(k.encode() + b"\0" + v for k, v in sorted(files.items()))).hexdigest()
+    last = st.session_state.get("_last_commit")
+    if last and last[0] == digest and time.time() - last[1] < 60:
+        return
     branch = st.secrets.get("GH_BRANCH", "main")
     head = gh(f"git/ref/heads/{branch}")["object"]["sha"]
     base_tree = gh(f"git/commits/{head}")["tree"]["sha"]
@@ -406,6 +417,74 @@ def commit_files(files: dict, message: str):
     commit = gh("git/commits", "POST",
                 json={"message": message, "tree": new_tree["sha"], "parents": [head]})
     gh(f"git/refs/heads/{branch}", "PATCH", json={"sha": commit["sha"]})
+    st.session_state["_last_commit"] = (digest, time.time())
+
+
+def apk_info(data: bytes):
+    """APK(zip) 안 AndroidManifest.xml(이진 XML)에서 package·versionCode·versionName 을 읽음.
+    APK가 아니거나 읽을 수 없으면 None."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            axml = z.read("AndroidManifest.xml")
+    except Exception:
+        return None
+    try:
+        if struct.unpack_from("<HHI", axml, 0)[0] != 0x0003:
+            return None
+        pos = struct.unpack_from("<HHI", axml, 0)[1]
+        strings = []
+        res_ids = []
+        while pos + 8 <= len(axml):
+            ctype, hsize, csize = struct.unpack_from("<HHI", axml, pos)
+            if csize <= 0:
+                break
+            if ctype == 0x0001:  # 문자열 풀
+                count, _styles, flags, str_start, _ = struct.unpack_from("<IIIII", axml, pos + 8)
+                utf8 = bool(flags & 0x100)
+                offs = struct.unpack_from(f"<{count}I", axml, pos + 28)
+                base = pos + str_start
+                for o in offs:
+                    p = base + o
+                    if utf8:
+                        n = axml[p]; p += 2 if n & 0x80 else 1
+                        n = axml[p]
+                        if n & 0x80:
+                            n = ((n & 0x7F) << 8) | axml[p + 1]; p += 2
+                        else:
+                            p += 1
+                        strings.append(axml[p:p + n].decode("utf-8", "replace"))
+                    else:
+                        n = struct.unpack_from("<H", axml, p)[0]; p += 2
+                        if n & 0x8000:
+                            n = ((n & 0x7FFF) << 16) | struct.unpack_from("<H", axml, p)[0]; p += 2
+                        strings.append(axml[p:p + n * 2].decode("utf-16-le", "replace"))
+            elif ctype == 0x0180:  # 리소스 ID 표
+                res_ids = list(struct.unpack_from(f"<{(csize - hsize) // 4}I", axml, pos + hsize))
+            elif ctype == 0x0102:  # 시작 태그
+                name_i = struct.unpack_from("<I", axml, pos + 20)[0]
+                if strings[name_i] == "manifest":
+                    attr_start, attr_size, attr_count = struct.unpack_from("<HHH", axml, pos + 24)
+                    out = {}
+                    for k in range(attr_count):
+                        a = pos + 16 + attr_start + k * attr_size
+                        _ns, nm, raw, _sz, _r, dtype, dval = struct.unpack_from("<IIIHBBI", axml, a)
+                        key = strings[nm] if nm < len(strings) else ""
+                        rid = res_ids[nm] if nm < len(res_ids) else 0
+                        if rid == 0x0101021B: key = "versionCode"
+                        if rid == 0x0101021C: key = "versionName"
+                        if dtype == 0x03 or raw != 0xFFFFFFFF:
+                            val = strings[raw] if raw != 0xFFFFFFFF else strings[dval]
+                        else:
+                            val = dval
+                        out[key] = val
+                    code = out.get("versionCode")
+                    return {"package": str(out.get("package", "")),
+                            "versionCode": int(code) if code is not None else None,
+                            "versionName": str(out.get("versionName", ""))}
+            pos += csize
+    except Exception:
+        return None
+    return None
 
 
 def gen_mp3(text: str, voice: str) -> bytes:
@@ -424,14 +503,34 @@ def gen_mp3(text: str, voice: str) -> bytes:
         os.unlink(path)
 
 
+@st.cache_resource
+def _login_fails():
+    """서버 전체에서 공유하는 비밀번호 실패 기록 (최근 실패 시각 목록)"""
+    return {"times": []}
+
+
 def check_admin() -> bool:
     if st.session_state.get("auth"):
         return True
+    secret = str(_secret("ADMIN_PASSWORD", "") or "")
+    if not secret:
+        st.error("관리자 비밀번호가 설정되지 않아 관리 화면을 잠가 두었어요. "
+                 "Streamlit 설정(Secrets)에 ADMIN_PASSWORD 를 넣어 주세요.")
+        return False
+    fails = _login_fails()
+    now = time.time()
+    fails["times"] = [t for t in fails["times"] if now - t < 600]
+    if len(fails["times"]) >= 5:
+        wait = int(600 - (now - min(fails["times"]))) // 60 + 1
+        st.error(f"비밀번호가 여러 번 틀려서 잠시 잠갔어요. 약 {wait}분 뒤에 다시 해 주세요.")
+        return False
     pw = st.text_input("비밀번호", type="password", key="admin_pw")
     if st.button("확인", key="admin_ok"):
-        if pw == st.secrets.get("ADMIN_PASSWORD", ""):
+        if pw and hmac.compare_digest(pw.encode(), secret.encode()):
+            fails["times"].clear()
             st.session_state.auth = True
             st.rerun()
+        fails["times"].append(now)
         st.error("비밀번호가 달라요")
     return False
 
@@ -1048,7 +1147,7 @@ def page_admin(words):
     _bad = [_l.strip() for _l in text.splitlines()
             if _l.strip() and len(re.split(r"[,\t]", _l.strip())) > 4]
     if _bad:
-        st.warning(f"⚠ 쉼표가 너무 많은 줄 {len(_bad)}개 — 뜻 안의 쉼표는 `·` 로 바꿔 주세요: "
+        st.warning(f"⚠ 쉼표가 너무 많은 줄 {len(_bad)}개 — 뜻 안의 쉼표는 `·` 로 바꿔 주세요 (고치기 전엔 저장 안 돼요): "
                    + " / ".join(_bad[:5]) + (" …" if len(_bad) > 5 else ""))
 
     # 서버 발음 파일 상태 — 저장 후 페이지가 새로고침돼도 여기서 항상 확인 가능
@@ -1079,6 +1178,15 @@ def page_admin(words):
                                   "emoji": parts[2], "group": parts[3]})
         if not new_words:
             st.error("저장할 단어가 없어요. 형식: 영어,뜻")
+            return
+        if _bad:
+            st.error("쉼표가 너무 많은 줄이 있어 저장하지 않았어요 — 뜻 안의 쉼표는 · 로 바꿔 주세요:\n\n"
+                     + "\n".join(f"- {b}" for b in _bad[:10]))
+            return
+        from collections import Counter as _C
+        _dup = [k for k, v in _C(w["en"].lower() for w in new_words).items() if v > 1]
+        if _dup:
+            st.error("같은 영어 단어가 두 번 이상 있어 저장하지 않았어요: " + ", ".join(_dup[:20]))
             return
 
         buf = io.StringIO()
@@ -1162,6 +1270,13 @@ def page_admin(words):
         index=int(_cfg.get("speakLeniency", 2)),
         format_func=lambda v: {0:"0 엄격", 1:"1 보통", 2:"2 관대(기본)", 3:"3 매우 관대"}[v])
     st.caption("말하기 인식이 자꾸 실패하면 관대함을 3으로 올려보세요. 아무 소리나 통과되면 1로 낮추세요.")
+    _rstar, _smax = int(_cfg.get("retryStar", 1)), int(_cfg.get("spellMaxTries", 3))
+    if SHOW_STARS:   # 초등판: 별·철자 규칙 (앱 v6.4부터 적용)
+        st.markdown("**별·철자 규칙** (앱 v6.4부터 적용)")
+        _rstar = 1 if st.checkbox("'틀린 것만 다시'를 다 맞혀도 ⭐ 주기 (끄면 첫 판 만점일 때만 ⭐)",
+                                  value=bool(_rstar)) else 0
+        _smax = st.number_input("철자 퀴즈를 이 횟수만큼 못 맞히면 ⭐ 없이 다음으로 넘어가기 (0=넘어가지 않음)",
+                                0, 20, _smax)
     _rm_on, _rm_time, _rm_days, _rm_msg = _cfg.get("remind", 1), _cfg.get("remindTime", "20:00"), \
         _cfg.get("remindDays", "1234567"), _cfg.get("remindMsg", "")
     if not SHOW_STARS:   # 중등판: 하루 한 번 공부 알림
@@ -1193,6 +1308,8 @@ def page_admin(words):
             **_cfg,
             "showAbc": 1 if _abc else 0,
             "childName": _child.strip(),
+            "retryStar": int(_rstar),
+            "spellMaxTries": int(_smax),
             "batchSize": int(_batch),
             "batchStar": int(_bstar),
             "dailyStarCap": int(_cap),
@@ -1226,33 +1343,40 @@ def page_admin(words):
             cur_v = f"v{v.get('versionName')} (code {cur_code})"
         except Exception:
             pass
-    st.caption(f"서버에 올라온 버전: {cur_v} · 올리면 앱의 관리자 화면 > 🔄 앱 업데이트에서 받을 수 있어요")
+    st.caption(f"서버에 올라온 버전: {cur_v} · 버전 번호는 APK 안에서 자동으로 읽어요")
 
-    c1, c2 = st.columns(2)
-    vname = c1.text_input("versionName (예: 2.2)")
-    vcode = c2.number_input(
-        "versionCode — build.gradle의 versionCode와 같게, 이전보다 크게",
-        min_value=1, step=1, value=max(cur_code + 1, 1),
-    )
-    if cur_code and vcode <= cur_code:
-        st.warning(f"지금 서버 코드({cur_code})보다 커야 폰에서 업데이트 버튼이 켜져요")
+    want_pkg = "com.wordfriend.mid" if SUPA_TABLE.endswith("_mid") else "com.wordfriend.app"
     apk = st.file_uploader("서명된 APK 파일", type=["apk"])
-
-    if st.button("📲 APK 업로드", use_container_width=True):
-        if not apk or not vname.strip():
-            st.error("APK 파일과 versionName 을 입력해 주세요")
+    info = None
+    if apk:
+        info = apk_info(apk.getvalue())
+        if not info:
+            st.error("APK 파일을 읽지 못했어요. 빌드된 .apk 파일이 맞는지 확인해 주세요.")
         else:
-            import json as _json
-            data = apk.getvalue()
-            meta = _json.dumps({"versionCode": int(vcode), "versionName": vname.strip(),
-                                "size": len(data)}).encode("utf-8")
-            try:
-                with st.spinner(f"업로드 중… ({len(data)//1024} KB)"):
-                    commit_files({"app/wordfriend.apk": data, "app/version.json": meta},
-                                 f"app: v{vname.strip()} (code {int(vcode)})")
-                st.success(f"업로드 완료! 앱에서 [관리자 → 🔄 앱 업데이트] 로 설치할 수 있어요")
-            except Exception as e:
-                st.error(f"GitHub 저장 실패: {e}")
+            st.info(f"📦 APK 안 정보: {info['package']} · v{info['versionName']} (code {info['versionCode']})")
+    problem = None
+    if info:
+        if info["package"] != want_pkg:
+            problem = f"이 웹은 {want_pkg} 전용이에요. 올린 APK: {info['package']}"
+        elif not info["versionCode"] or info["versionCode"] <= cur_code:
+            problem = (f"APK 버전 코드({info['versionCode']})가 서버({cur_code})보다 커야 폰에서 업데이트가 떠요. "
+                       "build.gradle의 versionCode를 올려서 다시 빌드해 주세요.")
+        if problem:
+            st.error(problem)
+
+    if st.button("📲 APK 업로드", use_container_width=True, disabled=not info or bool(problem)):
+        import json as _json
+        data = apk.getvalue()
+        vname, vcode = info["versionName"], int(info["versionCode"])
+        meta = _json.dumps({"versionCode": vcode, "versionName": vname,
+                            "size": len(data)}).encode("utf-8")
+        try:
+            with st.spinner(f"업로드 중… ({len(data)//1024} KB)"):
+                commit_files({"app/wordfriend.apk": data, "app/version.json": meta},
+                             f"app: v{vname} (code {vcode})")
+            st.success(f"업로드 완료! v{vname} (code {vcode}) — 앱에서 [관리자 → 🔄 앱 업데이트] 로 설치할 수 있어요")
+        except Exception as e:
+            st.error(f"GitHub 저장 실패: {e}")
 
 
 # ---------- 메인 ----------
@@ -1264,7 +1388,8 @@ if os.path.exists(GRAMMAR_FILE):
     _menu.append("📐 문장 공부 관리")
 if os.path.exists(READING_FILE):
     _menu.append("📄 짧은 글 관리")
-tab = st.sidebar.radio("메뉴", _menu)
+# 휴대폰에서 옆 메뉴가 본문을 가리지 않게 위쪽 가로 메뉴로
+tab = st.radio("메뉴", _menu, horizontal=True, label_visibility="collapsed", key="menu")
 if tab.startswith("📖"):
     page_learn(words)
 elif tab.startswith("🎯"):
