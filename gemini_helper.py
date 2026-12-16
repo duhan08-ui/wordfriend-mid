@@ -8,6 +8,8 @@ import json
 import re
 import unicodedata
 
+import time
+
 import requests
 
 API = "https://generativelanguage.googleapis.com/v1beta"
@@ -15,10 +17,28 @@ TIMEOUT = 60
 BATCH = 40  # 한 번에 물어보는 단어 수
 
 
-def pick_model(key: str) -> str:
-    """generateContent 를 지원하는 모델 중 flash(빠르고 싼 것) → pro 순으로, 버전이 높은 것을 고른다."""
-    r = requests.get(f"{API}/models", params={"key": key, "pageSize": 200}, timeout=TIMEOUT)
-    r.raise_for_status()
+class GeminiError(RuntimeError):
+    """화면에 보여도 되는 오류 (주소·키를 담지 않는다)"""
+
+
+def _headers(key):
+    # 키는 주소(?key=)가 아니라 머리글로 보낸다 → 오류 문구에 키가 찍히지 않게
+    return {"x-goog-api-key": key}
+
+
+def _models(key):
+    try:
+        r = requests.get(f"{API}/models", params={"pageSize": 200}, headers=_headers(key), timeout=TIMEOUT)
+    except requests.RequestException as e:
+        raise GeminiError(f"제미나이에 연결하지 못했어요 ({type(e).__name__})") from None
+    if r.status_code >= 400:
+        raise GeminiError(f"모델 목록을 못 받았어요 (HTTP {r.status_code}) — 키를 확인해 주세요")
+    return r
+
+
+def ranked_models(key: str):
+    """generateContent 를 지원하는 모델을 좋은 순서로: flash(빠르고 싼 것) → pro, 같은 종류면 버전이 높은 것부터."""
+    r = _models(key)
     names = []
     for m in r.json().get("models", []):
         if "generateContent" not in (m.get("supportedGenerationMethods") or []):
@@ -38,7 +58,51 @@ def pick_model(key: str) -> str:
         kind = 2 if "flash" in n else (1 if "pro" in n else 0)
         return (kind, v, -len(n))
 
-    return max(names, key=score)
+    return sorted(set(names), key=score, reverse=True)
+
+
+def pick_model(key: str) -> str:
+    return ranked_models(key)[0]
+
+
+def _generate(key, models, prompt, temperature):
+    """모델을 차례로 써 보며 응답 글을 받는다. 바쁨(429·5xx)이면 잠깐 쉬고 다시, 그래도 안 되면 다음 모델.
+    반환: (글, 실제로 쓴 모델)"""
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": temperature},
+    }
+    last = "알 수 없는 오류"
+    for model in models[:3]:
+        for wait in (0, 3, 8):
+            if wait:
+                time.sleep(wait)
+            try:
+                r = requests.post(f"{API}/models/{model}:generateContent", headers=_headers(key),
+                                  json=body, timeout=TIMEOUT)
+            except requests.RequestException as e:
+                last = f"{model}: 연결 실패 ({type(e).__name__})"
+                continue
+            if r.status_code == 200:
+                try:
+                    return r.json()["candidates"][0]["content"]["parts"][0]["text"], model
+                except Exception:
+                    last = f"{model}: 응답 형식이 달라요"
+                    break
+            last = f"{model}: HTTP {r.status_code}"
+            if r.status_code in (429, 500, 502, 503, 504):
+                continue        # 바쁨 → 잠깐 뒤 다시
+            break               # 그 밖의 오류 → 다음 모델
+    raise GeminiError(f"제미나이가 지금 답하지 않아요 ({last}). 잠시 뒤 다시 해 주세요")
+
+
+def _parse_array(text):
+    try:
+        arr = json.loads(text)
+    except json.JSONDecodeError:
+        m = re.search(r"\[.*\]", text, re.S)
+        arr = json.loads(m.group(0)) if m else []
+    return arr if isinstance(arr, list) else []
 
 
 def _prompt(words, level):
@@ -81,25 +145,17 @@ def fill(words, level, key, model=None):
     words = [w for w in dict.fromkeys(w.strip() for w in words) if w]
     if not words:
         return {}, model
-    model = model or pick_model(key)
+    models = ranked_models(key)
+    if model in models:
+        models.remove(model)
+        models.insert(0, model)   # 지난번에 잘 된 모델부터
     out = {}
     for i in range(0, len(words), BATCH):
         chunk = words[i:i + BATCH]
-        body = {
-            "contents": [{"parts": [{"text": _prompt(chunk, level)}]}],
-            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
-        }
-        r = requests.post(f"{API}/models/{model}:generateContent", params={"key": key},
-                          json=body, timeout=TIMEOUT)
-        r.raise_for_status()
-        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        try:
-            arr = json.loads(text)
-        except json.JSONDecodeError:
-            m = re.search(r"\[.*\]", text, re.S)
-            arr = json.loads(m.group(0)) if m else []
+        text, model = _generate(key, models, _prompt(chunk, level), 0.2)
+        arr = _parse_array(text)
         asked = {w.lower() for w in chunk}
-        for item in arr if isinstance(arr, list) else []:
+        for item in arr:
             if not isinstance(item, dict):
                 continue
             en = str(item.get("en", "")).strip().lower()
@@ -148,29 +204,28 @@ def tips(pairs, level, key, model=None):
              if en.strip() and en.strip().lower() not in seen and not seen.add(en.strip().lower())]
     if not pairs:
         return {}, model
-    model = model or pick_model(key)
+    models = ranked_models(key)
+    if model in models:
+        models.remove(model)
+        models.insert(0, model)
     out = {}
+    failed = None
     for i in range(0, len(pairs), BATCH):
         chunk = pairs[i:i + BATCH]
-        body = {
-            "contents": [{"parts": [{"text": _tip_prompt(chunk, level)}]}],
-            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.4},
-        }
-        r = requests.post(f"{API}/models/{model}:generateContent", params={"key": key},
-                          json=body, timeout=TIMEOUT)
-        r.raise_for_status()
-        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
         try:
-            arr = json.loads(text)
-        except json.JSONDecodeError:
-            m = re.search(r"\[.*\]", text, re.S)
-            arr = json.loads(m.group(0)) if m else []
+            text, model = _generate(key, models, _tip_prompt(chunk, level), 0.4)
+        except GeminiError as e:
+            failed = e          # 이 묶음만 건너뛰고, 만든 것까지는 돌려준다 (다음에 단추를 누르면 나머지만)
+            continue
+        arr = _parse_array(text)
         asked = {en.lower() for en, _ in chunk}
-        for item in arr if isinstance(arr, list) else []:
+        for item in arr:
             if not isinstance(item, dict):
                 continue
             en = str(item.get("en", "")).strip().lower()
             tip = _clean_tip(str(item.get("tip", "")))
             if en in asked and tip:
                 out[en] = tip
+    if failed and not out:
+        raise failed
     return out, model

@@ -1238,6 +1238,9 @@ def page_admin(words):
                 try:
                     commit_files({"tips.json": _tips_bytes(_tips_now, words)}, f"tips: 기억 요령 {_n}개 추가")
                     st.success(f"기억 요령 {_n}개를 만들어 저장했어요. 앱은 다음에 열 때 받아 가요.")
+                    if _n < len(_no_tip):
+                        st.info(f"나머지 {len(_no_tip) - _n}개는 이번에 못 만들었어요 (제미나이가 바쁘거나 형식이 안 맞음). "
+                                "단추를 다시 누르면 없는 것만 다시 만들어요.")
                 except Exception as e:
                     st.error(f"GitHub 저장 실패: {e}")
             else:
