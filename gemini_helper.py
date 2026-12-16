@@ -110,3 +110,67 @@ def fill(words, level, key, model=None):
                 continue
             out[en] = {"ko": ko, "emoji": _clean_emoji(str(item.get("emoji", "")))}
     return out, model
+
+
+# ---------------- 기억 요령 (틀린 단어 아래에 보여 줄 한 줄) ----------------
+
+def _tip_prompt(pairs, level):
+    if level == "elem":
+        who = ("초등학교 3학년 아이가 영어 단어를 틀렸을 때 보여 줄 '기억 요령'이야. "
+               "아이가 바로 알아듣는 쉬운 말, 반말 말투(~해, ~야)로.")
+    else:
+        who = ("중학생 수준 영어를 공부하는 사람이 단어를 틀렸을 때 보여 줄 '기억 요령'이야. "
+               "존댓말 없이 간결한 설명체(~이다, ~로 기억)로.")
+    lines = "\n".join(f"- {en} = {ko}" for en, ko in pairs)
+    return (
+        f"{who}\n"
+        "규칙:\n"
+        "1. 단어마다 한 줄, 40자 이내 우리말.\n"
+        "2. 소리·모양 연상, 쉬운 예문 조각, 비슷한 단어와 구별 중 가장 기억에 남는 것 하나.\n"
+        "3. 틀린 정보나 억지 발음 연상 금지. 무섭거나 아이에게 부적절한 내용 금지.\n"
+        "4. 영어 단어를 다시 쓸 때는 철자 그대로.\n"
+        "출력: JSON 배열만. 예: [{\"en\":\"giraffe\",\"tip\":\"목이 길~어서 높은 잎을 먹는 기린\"}]\n"
+        f"단어:\n{lines}"
+    )
+
+
+def _clean_tip(s: str) -> str:
+    s = re.sub(r"\s+", " ", (s or "").strip())
+    if not s or len(s) > 60:
+        return ""
+    return s
+
+
+def tips(pairs, level, key, model=None):
+    """pairs: [(영어, 뜻)] → {영어(소문자): 기억 요령}. 형식이 틀린 답은 빠진다."""
+    seen = set()
+    pairs = [(en.strip(), ko.strip()) for en, ko in pairs
+             if en.strip() and en.strip().lower() not in seen and not seen.add(en.strip().lower())]
+    if not pairs:
+        return {}, model
+    model = model or pick_model(key)
+    out = {}
+    for i in range(0, len(pairs), BATCH):
+        chunk = pairs[i:i + BATCH]
+        body = {
+            "contents": [{"parts": [{"text": _tip_prompt(chunk, level)}]}],
+            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.4},
+        }
+        r = requests.post(f"{API}/models/{model}:generateContent", params={"key": key},
+                          json=body, timeout=TIMEOUT)
+        r.raise_for_status()
+        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        try:
+            arr = json.loads(text)
+        except json.JSONDecodeError:
+            m = re.search(r"\[.*\]", text, re.S)
+            arr = json.loads(m.group(0)) if m else []
+        asked = {en.lower() for en, _ in chunk}
+        for item in arr if isinstance(arr, list) else []:
+            if not isinstance(item, dict):
+                continue
+            en = str(item.get("en", "")).strip().lower()
+            tip = _clean_tip(str(item.get("tip", "")))
+            if en in asked and tip:
+                out[en] = tip
+    return out, model

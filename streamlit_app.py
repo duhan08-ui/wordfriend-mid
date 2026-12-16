@@ -1179,6 +1179,40 @@ def _fill_with_gemini(new_words, old_words) -> bool:
     return True
 
 
+def _load_tips() -> dict:
+    """기억 요령 tips.json → {영어(소문자): 한 줄}"""
+    import json as _tj
+    try:
+        return dict(_tj.load(open("tips.json", encoding="utf-8")).get("tips", {}))
+    except Exception:
+        return {}
+
+
+def _tips_bytes(tips: dict, words_now) -> bytes:
+    """지금 단어장에 있는 단어의 요령만 남겨 tips.json 으로"""
+    import json as _tj
+    keep = {w["en"].lower() for w in words_now}
+    body = {"version": 1, "tips": {k: v for k, v in sorted(tips.items()) if k in keep}}
+    return _tj.dumps(body, ensure_ascii=False, indent=0).encode("utf-8")
+
+
+def _make_tips(words_list, tips: dict) -> int:
+    """요령이 없는 단어만 제미나이로 만들어 tips 에 더한다. 만든 개수 반환 (키가 없거나 실패면 0)"""
+    key = _gemini_key()
+    need = [(w["en"], w["ko"]) for w in words_list if w["en"].lower() not in tips and w["ko"]]
+    if not key or not need:
+        return 0
+    try:
+        with st.spinner(f"💡 제미나이가 기억 요령 {len(need)}개를 만드는 중…"):
+            got, model = gemini_helper.tips(need, "mid", key, st.session_state.get("gemini_model"))
+        st.session_state["gemini_model"] = model
+    except Exception as e:
+        st.warning(f"기억 요령 만들기 실패 (단어 저장에는 영향 없음): {e}")
+        return 0
+    tips.update(got)
+    return len(got)
+
+
 def page_admin(words):
     st.subheader("⚙️ 단어 관리 (보호자)")
 
@@ -1194,6 +1228,20 @@ def page_admin(words):
             st.success(f"연결 성공 ({_model}): " + " · ".join(f"{k} {v['ko']} {v['emoji']}" for k, v in _got.items()))
         except Exception as e:
             st.error(f"제미나이 연결 실패: {e}")
+    if _gemini_key():
+        _tips_now = _load_tips()
+        _no_tip = [w for w in words if w["en"].lower() not in _tips_now]
+        st.caption(f"💡 기억 요령(틀린 단어 아래에 보이는 한 줄): {len(words) - len(_no_tip)}/{len(words)}개 준비됨")
+        if _no_tip and st.button(f"💡 기억 요령 채우기 (없는 {len(_no_tip)}개만)", key="tips_fill"):
+            _n = _make_tips(_no_tip, _tips_now)
+            if _n:
+                try:
+                    commit_files({"tips.json": _tips_bytes(_tips_now, words)}, f"tips: 기억 요령 {_n}개 추가")
+                    st.success(f"기억 요령 {_n}개를 만들어 저장했어요. 앱은 다음에 열 때 받아 가요.")
+                except Exception as e:
+                    st.error(f"GitHub 저장 실패: {e}")
+            else:
+                st.warning("만든 기억 요령이 없어요")
     st.markdown("✨ **영어 단어만 적어도 돼요** — 뜻·이모지가 비어 있으면 저장할 때 제미나이가 채워서 바로 저장해요 (그룹을 비우면 바로 위 단어와 같은 그룹).")
     st.markdown("한 줄에 한 단어씩 · 형식: `영어,뜻,이모지,그룹` — 그룹은 아이 화면에 그대로 보이니 읽기 쉬운 이름으로 (예: 중1-1 학교생활) · "
                 "**뜻에 쉼표(,) 금지** — 여러 뜻은 `·` 로 (예: `lie,거짓말·눕다,🤥,중2-2 친구·관계`)")
@@ -1275,12 +1323,16 @@ def page_admin(words):
 
         if not _fill_with_gemini(new_words, words):
             return
+        _tips = _load_tips()
+        _made_tips = _make_tips([w for w in new_words if w["en"].lower() not in _old_en], _tips)   # 새 단어만 (나머지는 '기억 요령 채우기' 단추로)
 
         buf = io.StringIO()
         buf.write("en,ko,emoji,group\n")
         for w in new_words:
             buf.write(",".join([w["en"], w["ko"], w["emoji"], w["group"]]) + "\n")
         files = {"words.csv": buf.getvalue().encode("utf-8")}
+        if _made_tips or os.path.exists("tips.json"):
+            files["tips.json"] = _tips_bytes(_tips, new_words)   # 지운 단어의 요령도 같이 정리
 
         texts = [w["en"] for w in new_words] + PRAISES
         todo = [t for t in texts if regen or not audio_path(t)]
