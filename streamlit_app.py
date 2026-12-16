@@ -1185,6 +1185,15 @@ def page_admin(words):
     if not check_admin():
         return
 
+    if _gemini_key() and st.button("✨ 제미나이 연결 시험 (저장 안 함)", key="gem_test"):
+        try:
+            with st.spinner("제미나이에게 물어보는 중…"):
+                _got, _model = gemini_helper.fill(["giraffe", "umbrella"], "mid", _gemini_key(),
+                                                  st.session_state.get("gemini_model"))
+            st.session_state["gemini_model"] = _model
+            st.success(f"연결 성공 ({_model}): " + " · ".join(f"{k} {v['ko']} {v['emoji']}" for k, v in _got.items()))
+        except Exception as e:
+            st.error(f"제미나이 연결 실패: {e}")
     st.markdown("✨ **영어 단어만 적어도 돼요** — 뜻·이모지가 비어 있으면 저장할 때 제미나이가 채워서 바로 저장해요 (그룹을 비우면 바로 위 단어와 같은 그룹).")
     st.markdown("한 줄에 한 단어씩 · 형식: `영어,뜻,이모지,그룹` — 그룹은 아이 화면에 그대로 보이니 읽기 쉬운 이름으로 (예: 중1-1 학교생활) · "
                 "**뜻에 쉼표(,) 금지** — 여러 뜻은 `·` 로 (예: `lie,거짓말·눕다,🤥,중2-2 친구·관계`)")
