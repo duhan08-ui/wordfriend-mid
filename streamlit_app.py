@@ -20,7 +20,12 @@ import zipfile
 import requests
 import streamlit as st
 
+import importlib
+
 import gemini_helper
+
+# 웹 서버는 앱 파일이 바뀌면 다시 읽지만, 따로 불러온 도우미 파일은 예전 것을 계속 쓴다 → 매번 새로 읽기
+gemini_helper = importlib.reload(gemini_helper)
 
 # 앱별 설정 (Secrets). 없으면 초등판 기본값 → 같은 코드로 초등판/중등판 둘 다 운영 가능
 def _secret(key, default):
