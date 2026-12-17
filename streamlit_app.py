@@ -412,8 +412,22 @@ def gh(path, method="GET", **kw):
     raise last
 
 
-def commit_files(files: dict, message: str):
-    """여러 파일(경로→bytes)을 GitHub에 '한 번의 커밋'으로 반영.
+def _gh_retry(path, method, **kw):
+    """방금 만든 조각·트리를 GitHub 가 바로 못 찾아 422 가 날 때가 있어(파일이 많을 때) → 잠깐 쉬고 다시"""
+    for wait in (0, 2, 5, 10, 20, 30):
+        if wait:
+            time.sleep(wait)
+        try:
+            return gh(path, method, **kw)
+        except requests.HTTPError as e:
+            if getattr(e, "status", 0) != 422 or wait == 30:
+                raise
+
+
+def commit_files(files: dict, message: str, chunk: int = 80):
+    """여러 파일(경로→bytes)을 GitHub에 커밋. 파일이 많으면 chunk 개씩 나눠 여러 커밋으로 올린다
+    (한 번에 수백 개를 묶으면 GitHub 가 방금 만든 조각을 못 찾아 실패하는 일이 있어서).
+    .json 처럼 앱이 읽는 목록 파일은 마지막 커밋에 넣어, 발음 파일이 먼저 올라가게 한다.
     같은 내용을 1분 안에 또 저장하면(버튼 연속 누름) 커밋을 다시 만들지 않음"""
     digest = hashlib.sha256(
         b"".join(k.encode() + b"\0" + v for k, v in sorted(files.items()))).hexdigest()
@@ -421,26 +435,21 @@ def commit_files(files: dict, message: str):
     if last and last[0] == digest and time.time() - last[1] < 60:
         return
     branch = st.secrets.get("GH_BRANCH", "main")
-    head = gh(f"git/ref/heads/{branch}")["object"]["sha"]
-    base_tree = gh(f"git/commits/{head}")["tree"]["sha"]
-    tree = []
-    for path, data in files.items():
-        blob = gh("git/blobs", "POST",
-                  json={"content": base64.b64encode(data).decode(), "encoding": "base64"})
-        tree.append({"path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]})
-    # 파일이 많으면 방금 만든 조각(blob)을 GitHub 가 바로 못 찾아 422 가 날 때가 있어 → 잠깐 쉬고 다시
-    for wait in (0, 2, 5, 10, 20):
-        if wait:
-            time.sleep(wait)
-        try:
-            new_tree = gh("git/trees", "POST", json={"base_tree": base_tree, "tree": tree})
-            break
-        except requests.HTTPError as e:
-            if getattr(e, "status", 0) != 422 or wait == 20:
-                raise
-    commit = gh("git/commits", "POST",
-                json={"message": message, "tree": new_tree["sha"], "parents": [head]})
-    gh(f"git/refs/heads/{branch}", "PATCH", json={"sha": commit["sha"]})
+    items = sorted(files.items(), key=lambda kv: (not kv[0].startswith("audio/"), kv[0]))
+    groups = [items[i:i + chunk] for i in range(0, len(items), chunk)] or [[]]
+    for n, group in enumerate(groups, 1):
+        head = gh(f"git/ref/heads/{branch}")["object"]["sha"]
+        base_tree = gh(f"git/commits/{head}")["tree"]["sha"]
+        tree = []
+        for path, data in group:
+            blob = gh("git/blobs", "POST",
+                      json={"content": base64.b64encode(data).decode(), "encoding": "base64"})
+            tree.append({"path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]})
+        new_tree = _gh_retry("git/trees", "POST", json={"base_tree": base_tree, "tree": tree})
+        msg = message if len(groups) == 1 else f"{message} ({n}/{len(groups)})"
+        commit = _gh_retry("git/commits", "POST",
+                           json={"message": msg, "tree": new_tree["sha"], "parents": [head]})
+        _gh_retry(f"git/refs/heads/{branch}", "PATCH", json={"sha": commit["sha"]})
     st.session_state["_last_commit"] = (digest, time.time())
 
 
