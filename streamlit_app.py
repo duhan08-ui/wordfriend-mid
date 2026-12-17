@@ -376,7 +376,8 @@ def page_quiz(words):
 
 def gh(path, method="GET", **kw):
     """GitHub API 호출. 일시적 오류(5xx·429·시간 초과)는 잠깐 쉬었다가 최대 5번까지 다시 시도
-    (발음 파일 수백 개를 올리다 한 번 504가 나도 그동안 만든 게 날아가지 않게)"""
+    (발음 파일 수백 개를 올리다 한 번 504가 나도 그동안 만든 게 날아가지 않게).
+    오류에는 GitHub 가 알려 준 이유를 붙인다 (토큰은 담지 않음)."""
     import time as _time
     last = None
     for attempt in range(5):
@@ -399,7 +400,14 @@ def gh(path, method="GET", **kw):
             last = requests.HTTPError(f"{r.status_code} {r.reason}", response=r)
             _time.sleep(2 * (attempt + 1))
             continue
-        r.raise_for_status()
+        if r.status_code >= 400:
+            try:
+                why = str(r.json().get("message", ""))[:200]
+            except Exception:
+                why = ""
+            e = requests.HTTPError(f"{r.status_code} {why} ({'/'.join(path.split('/')[:2])})", response=r)
+            e.status = r.status_code
+            raise e
         return r.json()
     raise last
 
@@ -420,7 +428,16 @@ def commit_files(files: dict, message: str):
         blob = gh("git/blobs", "POST",
                   json={"content": base64.b64encode(data).decode(), "encoding": "base64"})
         tree.append({"path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]})
-    new_tree = gh("git/trees", "POST", json={"base_tree": base_tree, "tree": tree})
+    # 파일이 많으면 방금 만든 조각(blob)을 GitHub 가 바로 못 찾아 422 가 날 때가 있어 → 잠깐 쉬고 다시
+    for wait in (0, 2, 5, 10, 20):
+        if wait:
+            time.sleep(wait)
+        try:
+            new_tree = gh("git/trees", "POST", json={"base_tree": base_tree, "tree": tree})
+            break
+        except requests.HTTPError as e:
+            if getattr(e, "status", 0) != 422 or wait == 20:
+                raise
     commit = gh("git/commits", "POST",
                 json={"message": message, "tree": new_tree["sha"], "parents": [head]})
     gh(f"git/refs/heads/{branch}", "PATCH", json={"sha": commit["sha"]})
