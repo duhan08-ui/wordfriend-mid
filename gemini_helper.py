@@ -30,6 +30,8 @@ def _quota_info(r):
     daily, wait = False, None
     try:
         err = r.json().get("error", {})
+        if re.search(r"per ?day|PerDay|daily", str(err.get("message", "")), re.I):
+            daily = True
         for d in err.get("details") or []:
             t = d.get("@type", "")
             if t.endswith("QuotaFailure"):
@@ -70,7 +72,7 @@ def ranked_models(key: str):
         n = m.get("name", "").split("/")[-1]
         if not n.startswith("gemini-"):
             continue
-        if any(bad in n for bad in ("lite", "image", "tts", "audio", "live", "embedding", "thinking", "exp", "preview")):
+        if any(bad in n for bad in ("image", "tts", "audio", "live", "embedding", "thinking", "exp", "preview")):
             continue
         names.append(n)
     if not names:
@@ -82,7 +84,13 @@ def ranked_models(key: str):
         kind = 2 if "flash" in n else (1 if "pro" in n else 0)
         return (kind, v, -len(n))
 
-    return sorted(set(names), key=score, reverse=True)
+    ranked = sorted(set(names), key=score, reverse=True)
+    # 무료 등급은 flash 가 하루 20번뿐이라, 셋째 자리에 하루 한도가 훨씬 큰 flash-lite 를 둔다
+    # (flash 가 되면 flash 를 쓰고, 오늘 한도가 끝났을 때만 lite 로 넘어감)
+    full = [n for n in ranked if "flash" in n and "lite" not in n]
+    lite = [n for n in ranked if "flash-lite" in n]
+    rest = [n for n in ranked if n not in full and n not in lite and "lite" not in n]
+    return full[:2] + lite[:1] + full[2:] + rest
 
 
 def pick_model(key: str) -> str:
