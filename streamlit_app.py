@@ -1078,6 +1078,11 @@ def page_reading_admin():
             bar.empty()
             if made:
                 d2 = _j.loads(_j.dumps(d))
+                try:    # 이 화면이 받아 둔 파일이 방금 저장 전 것일 수 있어, 서버의 최신 글 목록에 덧붙인다
+                    _cur = gh(f"contents/{READING_FILE}?ref={st.secrets.get('GH_BRANCH', 'main')}")
+                    d2 = _j.loads(base64.b64decode(_cur["content"]).decode("utf-8"))
+                except Exception:
+                    pass
                 for p_ in made:
                     p_ = {"id": _next_id([x["id"] for x in d2["passages"]], "p"), **p_}
                     d2["passages"].append(p_)
