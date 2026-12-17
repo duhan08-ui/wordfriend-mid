@@ -230,3 +230,150 @@ def tips(pairs, level, key, model=None):
     if failed and not out:
         raise failed
     return out, model
+
+
+# ---------------- 짧은 글 (중등 독해) ----------------
+
+_TOKEN = re.compile(r"[A-Za-z0-9]+(?:['’,\-.][A-Za-z0-9]+)*")
+Q_MAIN = ("[요지]", "[주제]", "[제목]")
+Q_DETAIL = ("[내용 일치]", "[내용 불일치]", "[어휘]")
+
+
+def _tokens(en: str):
+    """앱의 '단어 뜻' 칸과 같은 방식으로 영어 문장을 단어로 나눈다 (300,000 처럼 숫자 쉼표는 한 단어)"""
+    return _TOKEN.findall(en.replace(" / ", " "))
+
+
+def _passage_prompt(avoid_titles, vocab):
+    titles = "\n".join(f"- {t}" for t in avoid_titles)
+    words = ", ".join(vocab)
+    return (
+        "중학생이 영어 독해를 연습하는 앱에 넣을 짧은 영어 글 1편을 만들어 줘.\n"
+        "내용 규칙 (가장 중요):\n"
+        "1. 누구나 확인할 수 있는 확실한 사실이나 일상 이야기·의견 글만. 지어낸 연구·통계·인용 금지"
+        " ('한 연구에 따르면' 같은 말 금지). 연도·숫자·사람 이름은 널리 알려진 것만, 자신 없으면 쓰지 말 것.\n"
+        "2. 무섭거나 슬프거나 학생에게 맞지 않는 내용, 정치·종교, 상표·연예인 이름 금지.\n"
+        f"3. 아래 글들과 주제가 겹치지 않게:\n{titles}\n"
+        f"4. 가능하면 다음 단어 중 2~4개를 자연스럽게 쓰기: {words}\n"
+        "형식 규칙:\n"
+        "5. 영어 문장 6~8개, 문장마다 8~16단어, 중학교 2~3학년 수준.\n"
+        "6. en: 영어 문장을 의미 덩어리로 ' / '(띄어쓰기-슬래시-띄어쓰기)로 끊기. 덩어리 3~7개.\n"
+        "7. ko: en 덩어리와 같은 개수·같은 순서로 덩어리별 직역을 ' / '로 끊기 (영어 어순 그대로).\n"
+        "8. full: 자연스러운 우리말 완성 해석 한 문장.\n"
+        "9. w: 문장의 모든 영어 단어를 나온 순서대로 [단어, 이 문장에서의 뜻] 으로. 문장부호 빼고, 철자 그대로.\n"
+        "10. ord: 완성 해석에서 덩어리를 읽는 순서 (덩어리 번호 0부터, 모든 번호를 한 번씩).\n"
+        "11. why: 이 문장의 구조나 글 흐름을 우리말 한두 문장으로 쉽게 설명.\n"
+        "12. qs: 문제 2개, 보기 5개씩, a 는 정답 보기 번호(0부터), x 는 '근거: 본문 문장' 형식 해설.\n"
+        "    첫 문제는 [요지]/[주제]/[제목] 중 하나, 둘째 문제는 [내용 일치]/[내용 불일치]/[어휘] 중 하나로 q 맨 앞에 표시.\n"
+        "    정답은 본문만 보고 하나로 정해져야 하고, 오답은 본문과 분명히 달라야 함.\n"
+        "13. words: 글에서 중요한 단어 4~5개 {en, ko(글 속 뜻)}.\n"
+        "14. title: 영어 제목, tk: 우리말 제목.\n"
+        "출력: JSON 객체 하나만. 예:\n"
+        '{"title":"Why We Yawn","tk":"우리는 왜 하품을 할까","sents":[{"en":"Everyone / yawns / when they are tired.",'
+        '"ko":"모든 사람은 / 하품한다 / 그들이 피곤할 때","full":"모든 사람은 피곤할 때 하품을 한다.",'
+        '"w":[["Everyone","모든 사람"],["yawns","하품하다"],["when","~할 때"],["they","그들이"],["are","~이다"],["tired","피곤한"]],'
+        '"ord":[0,2,1],"why":"when 이 이끄는 덩어리가 \'언제\'를 알려 줘요."}],'
+        '"qs":[{"q":"[주제] 이 글의 주제로 가장 적절한 것은?","o":["…","…","…","…","…"],"a":0,"x":"근거: …"}],'
+        '"words":[{"en":"yawn","ko":"하품하다"}]}'
+    )
+
+
+def _clean_passage(p, rng):
+    """제미나이 답 → 앱 형식의 글. 앱에서 깨질 부분이 있으면 None. 자세히 보기 칸(w·ord)이 어긋나면 그 칸만 뺀다."""
+    if not isinstance(p, dict):
+        return None
+    title, tk = str(p.get("title", "")).strip(), str(p.get("tk", "")).strip()
+    raw = p.get("sents")
+    if not title or not tk or not isinstance(raw, list) or not 4 <= len(raw) <= 12:
+        return None
+    sents = []
+    for s in raw:
+        if not isinstance(s, dict):
+            return None
+        en = re.sub(r"\s*/\s*", " / ", str(s.get("en", "")).strip())
+        ko = re.sub(r"\s*/\s*", " / ", str(s.get("ko", "")).strip())
+        full = str(s.get("full", "")).strip()
+        ce = [c for c in en.split(" / ") if c.strip()]
+        ck = [c for c in ko.split(" / ") if c.strip()]
+        if not ce or len(ce) != len(ck) or not full:
+            return None
+        item = {"en": " / ".join(c.strip() for c in ce), "ko": " / ".join(c.strip() for c in ck), "full": full}
+        toks = _tokens(item["en"])
+        w = s.get("w")
+        if isinstance(w, list) and all(isinstance(x, list) and len(x) == 2 for x in w):
+            got = [(str(a).strip(), str(b).strip()) for a, b in w]
+            if [a for a, _ in got] == toks and all(b for _, b in got):
+                item["w"] = [[a, b] for a, b in got]
+            else:   # 순서·철자가 어긋나면 뜻 사전으로 다시 맞춘다
+                mean = {a.lower(): b for a, b in got if a and b}
+                if toks and all(t.lower() in mean for t in toks):
+                    item["w"] = [[t, mean[t.lower()]] for t in toks]
+        o = s.get("ord")
+        if isinstance(o, list) and len(ce) > 1 and all(isinstance(x, int) for x in o) \
+                and sorted(o) == list(range(len(ce))):
+            item["ord"] = o
+        why = str(s.get("why", "")).strip()
+        if why:
+            item["why"] = why[:200]
+        sents.append(item)
+    qs = []
+    for q in p.get("qs") or []:
+        if not isinstance(q, dict):
+            continue
+        text = str(q.get("q", "")).strip()
+        opts = [str(x).strip() for x in (q.get("o") or [])]
+        a = q.get("a")
+        if not text.startswith(Q_MAIN + Q_DETAIL) or len(opts) != 5 or not all(opts) \
+                or len(set(opts)) != 5 or not isinstance(a, int) or not 0 <= a < 5:
+            continue
+        right = opts[a]
+        rng.shuffle(opts)       # 제미나이는 정답을 앞쪽에 두는 버릇이 있어 섞는다
+        qs.append({"q": text, "o": opts, "a": opts.index(right), "x": str(q.get("x", "")).strip()})
+    if len(qs) < 2:
+        return None
+    words = []
+    body = " ".join(_tokens(" ".join(s["en"] for s in sents))).lower()
+    for w in p.get("words") or []:
+        if isinstance(w, dict):
+            en, ko = str(w.get("en", "")).strip(), str(w.get("ko", "")).strip()
+            if en and ko and en.lower().split()[0][:4] in body:
+                words.append({"en": en, "ko": ko})
+    return {"title": title, "tk": tk, "sents": sents, "qs": qs[:3], "words": words[:6]}
+
+
+def passages(n, avoid_titles, vocab, key, model=None, progress=None):
+    """짧은 글 n편 만들기 → (글 목록, 모델, 실패 수). 형식 검사를 통과한 글만 돌려준다."""
+    import random
+    rng = random.Random()
+    models = ranked_models(key)
+    if model in models:
+        models.remove(model)
+        models.insert(0, model)
+    out, fails, last = [], 0, None
+    avoid = list(avoid_titles)
+    for i in range(n):
+        if progress:
+            progress(i, n)
+        pick = rng.sample(list(vocab), min(15, len(vocab))) if vocab else []
+        try:
+            text, model = _generate(key, models, _passage_prompt(avoid, pick), 0.7)
+        except GeminiError as e:
+            fails, last = fails + 1, e
+            continue
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            m = re.search(r"\{.*\}", text, re.S)
+            try:
+                obj = json.loads(m.group(0)) if m else None
+            except json.JSONDecodeError:
+                obj = None
+        p = _clean_passage(obj, rng)
+        if p is None or p["title"].lower() in {t.lower() for t in avoid}:
+            fails += 1
+            continue
+        out.append(p)
+        avoid.append(p["title"])
+    if last and not out:
+        raise last
+    return out, model, fails

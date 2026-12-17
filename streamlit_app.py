@@ -1028,6 +1028,36 @@ def page_reading_admin():
         st.info("reading.json 이 없어요 (중등판 저장소에서만 사용)")
         return
     d.setdefault("passages", [])
+    if _gemini_key():
+        _n = st.selectbox("✨ 제미나이로 새 글 만들기", [5, 3, 1], format_func=lambda x: f"{x}편", key="gen_n")
+        st.caption("끊어 읽기·단어 뜻·해석 순서·문제까지 지금 글과 같은 형식으로 만들어요. 형식 검사를 통과한 글만 바로 저장돼요. "
+                   "1편에 30초~1분쯤 걸려요.")
+        if st.button(f"✨ 짧은 글 {_n}편 만들기 → 바로 저장", key="gen_reading", use_container_width=True):
+            bar = st.progress(0.0, text="제미나이가 글을 쓰는 중…")
+            try:
+                made, model, fails = gemini_helper.passages(
+                    _n, [x.get("title", "") for x in d["passages"]], [w["en"] for w in load_words()],
+                    _gemini_key(), st.session_state.get("gemini_model"),
+                    progress=lambda i, n: bar.progress(i / n, text=f"제미나이가 {i + 1}번째 글을 쓰는 중… ({i}/{n} 완료)"))
+                st.session_state["gemini_model"] = model
+            except Exception as e:
+                bar.empty()
+                st.error(f"글을 만들지 못했어요: {e}")
+                made, fails = [], 0
+            bar.empty()
+            if made:
+                d2 = _j.loads(_j.dumps(d))
+                for p_ in made:
+                    p_ = {"id": _next_id([x["id"] for x in d2["passages"]], "p"), **p_}
+                    d2["passages"].append(p_)
+                ids = [x["id"] for x in d2["passages"][-len(made):]]
+                if _save_reading(d2, f"reading: 제미나이 글 {len(made)}편 추가 ({ids[0]}~{ids[-1]})"):
+                    st.write("\n".join(f"- {x['id']} · {x['title']} ({x['tk']})" for x in d2["passages"][-len(made):]))
+                    if fails:
+                        st.info(f"{fails}편은 형식이 안 맞거나 제미나이가 바빠서 뺐어요. 다시 누르면 더 만들어요.")
+            elif fails:
+                st.warning("형식 검사를 통과한 글이 없어요. 잠시 뒤 다시 눌러 주세요.")
+        st.divider()
     st.caption("끊어 읽기는 영어와 우리말을 모두 ' / ' (띄어쓰기-슬래시-띄어쓰기)로 나누고, 덩어리 수를 똑같이 맞춰요.")
     kind = st.radio("무엇을 할까요?", ["📄 글 추가·수정", "🛠 전체 JSON"], horizontal=True)
 
