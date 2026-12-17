@@ -377,3 +377,62 @@ def passages(n, avoid_titles, vocab, key, model=None, progress=None):
     if last and not out:
         raise last
     return out, model, fails
+
+
+# ---------------- 예문 (초등 배우기 화면에 보여 줄 한 줄) ----------------
+
+def _example_prompt(pairs):
+    lines = "\n".join(f"- {en} = {ko}" for en, ko in pairs)
+    return (
+        "초등학교 3학년 아이가 영어 단어 카드에서 볼 아주 쉬운 예문을 단어마다 하나씩 만들어 줘.\n"
+        "규칙:\n"
+        "1. en: 3~7단어의 짧고 쉬운 영어 문장. 주어진 뜻으로 쓰고, 단어 철자를 그대로 넣기 (복수 -s 정도만 허용).\n"
+        "2. 아이 생활(가족·학교·동물·놀이·음식) 속 밝은 내용. 무섭거나 슬픈 내용, 상표·연예인 이름 금지.\n"
+        "3. 문법이 맞는 자연스러운 영어. 첫 글자는 대문자, 끝은 . ! ? 중 하나.\n"
+        "4. ko: 아이가 알아듣는 자연스러운 우리말 해석 (반말 '~해', '~야').\n"
+        "출력: JSON 배열만. 예: [{\"word\":\"dog\",\"en\":\"I have a big dog.\",\"ko\":\"나는 큰 개가 있어.\"}]\n"
+        f"단어:\n{lines}"
+    )
+
+
+def _has_word(sentence: str, word: str) -> bool:
+    toks = [t.lower() for t in re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", sentence)]
+    w = word.lower().strip()
+    if " " in w:     # ice cream 처럼 띄어 쓴 단어
+        return w in " ".join(toks)
+    return any(t in (w, w + "s", w + "es") or (w.endswith("y") and t == w[:-1] + "ies") for t in toks)
+
+
+def examples(pairs, key, model=None):
+    """pairs: [(영어, 뜻)] → {영어(소문자): {"en": 예문, "ko": 해석}}. 단어가 안 들어간 예문 등은 빠진다."""
+    seen = set()
+    pairs = [(en.strip(), ko.strip()) for en, ko in pairs
+             if en.strip() and en.strip().lower() not in seen and not seen.add(en.strip().lower())]
+    if not pairs:
+        return {}, model
+    models = ranked_models(key)
+    if model in models:
+        models.remove(model)
+        models.insert(0, model)
+    out, failed = {}, None
+    for i in range(0, len(pairs), BATCH):
+        chunk = pairs[i:i + BATCH]
+        try:
+            text, model = _generate(key, models, _example_prompt(chunk), 0.4)
+        except GeminiError as e:
+            failed = e
+            continue
+        asked = {en.lower(): en for en, _ in chunk}
+        for item in _parse_array(text):
+            if not isinstance(item, dict):
+                continue
+            w = str(item.get("word", "")).strip().lower()
+            en = re.sub(r"\s+", " ", str(item.get("en", "")).strip())
+            ko = re.sub(r"\s+", " ", str(item.get("ko", "")).strip())
+            n = len(en.split())
+            if w in asked and ko and 2 <= n <= 9 and len(en) <= 60 and len(ko) <= 40 \
+                    and en[:1].isupper() and en[-1:] in ".!?" and _has_word(en, asked[w]):
+                out[w] = {"en": en, "ko": ko}
+    if failed and not out:
+        raise failed
+    return out, model
