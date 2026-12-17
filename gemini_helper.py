@@ -21,6 +21,30 @@ class GeminiError(RuntimeError):
     """화면에 보여도 되는 오류 (주소·키를 담지 않는다)"""
 
 
+class GeminiQuota(GeminiError):
+    """오늘 쓸 수 있는 양(하루 한도)을 다 썼다 — 다시 눌러도 오늘은 안 됨"""
+
+
+def _quota_info(r):
+    """429 응답에서 (하루 한도인지, 기다리라는 초) 를 읽는다. 못 읽으면 (False, None)"""
+    daily, wait = False, None
+    try:
+        err = r.json().get("error", {})
+        for d in err.get("details") or []:
+            t = d.get("@type", "")
+            if t.endswith("QuotaFailure"):
+                for v in d.get("violations") or []:
+                    if "PerDay" in (v.get("quotaId", "") + v.get("quotaMetric", "")):
+                        daily = True
+            elif t.endswith("RetryInfo"):
+                m = re.match(r"([0-9.]+)s", str(d.get("retryDelay", "")))
+                if m:
+                    wait = float(m.group(1))
+    except Exception:
+        pass
+    return daily, wait
+
+
 def _headers(key):
     # 키는 주소(?key=)가 아니라 머리글로 보낸다 → 오류 문구에 키가 찍히지 않게
     return {"x-goog-api-key": key}
@@ -73,8 +97,15 @@ def _generate(key, models, prompt, temperature):
         "generationConfig": {"responseMimeType": "application/json", "temperature": temperature},
     }
     last = "알 수 없는 오류"
-    for model in models[:3]:
-        for wait in (0, 3, 8):
+    daily_models = 0
+    tried = models[:3]
+    for model in tried:
+        extra = 0
+        for wait in (0, 3, 8, -1):
+            if wait == -1:          # 분당 한도: 제미나이가 알려 준 만큼(최대 60초) 한 번 더 기다려 본다
+                if not extra:
+                    break
+                wait = extra
             if wait:
                 time.sleep(wait)
             try:
@@ -90,9 +121,20 @@ def _generate(key, models, prompt, temperature):
                     last = f"{model}: 응답 형식이 달라요"
                     break
             last = f"{model}: HTTP {r.status_code}"
-            if r.status_code in (429, 500, 502, 503, 504):
+            if r.status_code == 429:
+                daily, hint = _quota_info(r)
+                if daily:           # 이 모델은 오늘 한도 끝 → 바로 다음 모델
+                    daily_models += 1
+                    break
+                if hint:
+                    extra = min(60.0, hint + 1)
+                continue
+            if r.status_code in (500, 502, 503, 504):
                 continue        # 바쁨 → 잠깐 뒤 다시
             break               # 그 밖의 오류 → 다음 모델
+    if daily_models and daily_models == len(tried):
+        raise GeminiQuota("오늘 제미나이 무료 사용량을 다 썼어요. 한도는 매일 오후 5시(한국 시간)쯤 다시 채워져요. "
+                          "그 뒤에 다시 눌러 주세요 (만든 것까지는 저장돼요)")
     raise GeminiError(f"제미나이가 지금 답하지 않아요 ({last}). 잠시 뒤 다시 해 주세요")
 
 
@@ -215,6 +257,9 @@ def tips(pairs, level, key, model=None):
         chunk = pairs[i:i + BATCH]
         try:
             text, model = _generate(key, models, _tip_prompt(chunk, level), 0.4)
+        except GeminiQuota as e:
+            failed = e
+            break
         except GeminiError as e:
             failed = e          # 이 묶음만 건너뛰고, 만든 것까지는 돌려준다 (다음에 단추를 누르면 나머지만)
             continue
@@ -357,6 +402,9 @@ def passages(n, avoid_titles, vocab, key, model=None, progress=None):
         pick = rng.sample(list(vocab), min(15, len(vocab))) if vocab else []
         try:
             text, model = _generate(key, models, _passage_prompt(avoid, pick), 0.7)
+        except GeminiQuota as e:
+            fails, last = fails + (n - i), e
+            break
         except GeminiError as e:
             fails, last = fails + 1, e
             continue
@@ -419,6 +467,9 @@ def examples(pairs, key, model=None):
         chunk = pairs[i:i + BATCH]
         try:
             text, model = _generate(key, models, _example_prompt(chunk), 0.4)
+        except GeminiQuota as e:
+            failed = e
+            break               # 오늘 한도 끝 → 남은 묶음은 다음에
         except GeminiError as e:
             failed = e
             continue
