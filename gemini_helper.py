@@ -147,12 +147,24 @@ def _generate(key, models, prompt, temperature):
 
 
 def _parse_array(text):
-    try:
-        arr = json.loads(text)
-    except json.JSONDecodeError:
-        m = re.search(r"\[.*\]", text, re.S)
-        arr = json.loads(m.group(0)) if m else []
-    return arr if isinstance(arr, list) else []
+    """제미나이 답에서 JSON 배열을 꺼낸다. 형식이 조금 깨졌으면 { } 항목을 하나씩 살려 낸다 (오류를 내지 않음)."""
+    text = text or ""
+    for cand in (text, (re.search(r"\[.*\]", text, re.S) or [None])[0]):
+        if not cand:
+            continue
+        try:
+            arr = json.loads(cand)
+            if isinstance(arr, list):
+                return arr
+        except (json.JSONDecodeError, TypeError):
+            pass
+    out = []
+    for m in re.finditer(r"\{[^{}]*\}", text):     # 깨진 배열 속에서 멀쩡한 항목만
+        try:
+            out.append(json.loads(m.group(0)))
+        except json.JSONDecodeError:
+            pass
+    return out
 
 
 def _prompt(words, level):
