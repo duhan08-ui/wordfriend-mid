@@ -326,7 +326,8 @@ def _passage_prompt(avoid_titles, vocab):
         "7. ko: en 덩어리와 같은 개수·같은 순서로 덩어리별 직역을 ' / '로 끊기 (영어 어순 그대로).\n"
         "8. full: 자연스러운 우리말 완성 해석 한 문장.\n"
         "9. w: 문장의 모든 영어 단어를 나온 순서대로 [단어, 이 문장에서의 뜻] 으로. 문장부호 빼고, 철자 그대로.\n"
-        "10. ord: 완성 해석에서 덩어리를 읽는 순서 (덩어리 번호 0부터, 모든 번호를 한 번씩).\n"
+        "10. ord: full(완성 해석)에 덩어리 뜻이 나오는 순서 (덩어리 번호 0부터, 모든 번호를 한 번씩). 우리말은 동사가 맨 뒤라"
+        " 보통 영어 순서와 다름 — 예: 'I / met / my friend / at the park' → '나는 공원에서 친구를 만났다' → [0,3,2,1].\n"
         "11. why: 이 문장의 구조나 글 흐름을 우리말 한두 문장으로 쉽게 설명.\n"
         "12. qs: 문제 2개, 보기 5개씩, a 는 정답 보기 번호(0부터), x 는 '근거: 본문 문장' 형식 해설.\n"
         "    첫 문제는 [요지]/[주제]/[제목] 중 하나, 둘째 문제는 [내용 일치]/[내용 불일치]/[어휘] 중 하나로 q 맨 앞에 표시.\n"
@@ -380,7 +381,8 @@ def _clean_passage(p, rng, bad=None):
                     item["w"] = [[t, mean[t.lower()]] for t in toks]
         o = s.get("ord")
         if isinstance(o, list) and len(ce) > 1 and all(isinstance(x, int) for x in o) \
-                and sorted(o) == list(range(len(ce))):
+                and sorted(o) == list(range(len(ce))) and (len(ce) < 3 or o != list(range(len(ce)))):
+            # 덩어리 3개 이상인데 영어 순서 그대로면 거의 늘 틀린 답(우리말은 동사가 뒤로 감) → 그 칸만 뺀다
             item["ord"] = o
         why = str(s.get("why", "")).strip()
         if why:
