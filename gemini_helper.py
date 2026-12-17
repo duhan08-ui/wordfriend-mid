@@ -343,17 +343,21 @@ def _passage_prompt(avoid_titles, vocab):
     )
 
 
-def _clean_passage(p, rng):
+def _clean_passage(p, rng, bad=None):
     """제미나이 답 → 앱 형식의 글. 앱에서 깨질 부분이 있으면 None. 자세히 보기 칸(w·ord)이 어긋나면 그 칸만 뺀다."""
+    bad = bad if bad is not None else []
     if not isinstance(p, dict):
+        bad.append("답이 JSON 객체가 아님")
         return None
     title, tk = str(p.get("title", "")).strip(), str(p.get("tk", "")).strip()
     raw = p.get("sents")
     if not title or not tk or not isinstance(raw, list) or not 4 <= len(raw) <= 12:
+        bad.append(f"제목 또는 문장 수가 맞지 않음 (문장 {len(raw) if isinstance(raw, list) else '없음'})")
         return None
     sents = []
     for s in raw:
         if not isinstance(s, dict):
+            bad.append("문장 형식이 아님")
             return None
         en = re.sub(r"\s*/\s*", " / ", str(s.get("en", "")).strip())
         ko = re.sub(r"\s*/\s*", " / ", str(s.get("ko", "")).strip())
@@ -361,6 +365,7 @@ def _clean_passage(p, rng):
         ce = [c for c in en.split(" / ") if c.strip()]
         ck = [c for c in ko.split(" / ") if c.strip()]
         if not ce or len(ce) != len(ck) or not full:
+            bad.append(f"덩어리 수가 다름: 영어 {len(ce)} · 우리말 {len(ck)} ({item_en[:40] if (item_en := en) else ''})")
             return None
         item = {"en": " / ".join(c.strip() for c in ce), "ko": " / ".join(c.strip() for c in ck), "full": full}
         toks = _tokens(item["en"])
@@ -395,6 +400,7 @@ def _clean_passage(p, rng):
         rng.shuffle(opts)       # 제미나이는 정답을 앞쪽에 두는 버릇이 있어 섞는다
         qs.append({"q": text, "o": opts, "a": opts.index(right), "x": str(q.get("x", "")).strip()})
     if len(qs) < 2:
+        bad.append(f"형식이 맞는 문제가 {len(qs)}개뿐")
         return None
     words = []
     body = " ".join(_tokens(" ".join(s["en"] for s in sents))).lower()
@@ -415,6 +421,7 @@ def passages(n, avoid_titles, vocab, key, model=None, progress=None):
         models.remove(model)
         models.insert(0, model)
     out, fails, last = [], 0, None
+    reasons = []
     avoid = list(avoid_titles)
     for i in range(n):
         if progress:
@@ -436,15 +443,19 @@ def passages(n, avoid_titles, vocab, key, model=None, progress=None):
                 obj = json.loads(m.group(0)) if m else None
             except json.JSONDecodeError:
                 obj = None
-        p = _clean_passage(obj, rng)
-        if p is None or p["title"].lower() in {t.lower() for t in avoid}:
+        why = []
+        p = _clean_passage(obj, rng, why)
+        if p is not None and p["title"].lower() in {t.lower() for t in avoid}:
+            p, why = None, ["이미 있는 제목"]
+        if p is None:
             fails += 1
+            reasons.append(why[0] if why else "알 수 없음")
             continue
         out.append(p)
         avoid.append(p["title"])
     if last and not out:
         raise last
-    return out, model, fails
+    return out, model, fails, reasons
 
 
 # ---------------- 예문 (초등 배우기 화면에 보여 줄 한 줄) ----------------

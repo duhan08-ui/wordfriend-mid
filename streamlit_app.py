@@ -1066,7 +1066,7 @@ def page_reading_admin():
         if st.button(f"✨ 짧은 글 {_n}편 만들기 → 바로 저장", key="gen_reading", use_container_width=True):
             bar = st.progress(0.0, text="제미나이가 글을 쓰는 중…")
             try:
-                made, model, fails = gemini_helper.passages(
+                made, model, fails, reasons = gemini_helper.passages(
                     _n, [x.get("title", "") for x in d["passages"]], [w["en"] for w in load_words()],
                     _gemini_key(), st.session_state.get("gemini_model"),
                     progress=lambda i, n: bar.progress(i / n, text=f"제미나이가 {i + 1}번째 글을 쓰는 중… ({i}/{n} 완료)"))
@@ -1074,7 +1074,7 @@ def page_reading_admin():
             except Exception as e:
                 bar.empty()
                 st.error(f"글을 만들지 못했어요: {e}")
-                made, fails = [], 0
+                made, fails, reasons = [], 0, []
             bar.empty()
             if made:
                 d2 = _j.loads(_j.dumps(d))
@@ -1088,6 +1088,8 @@ def page_reading_admin():
                         st.info(f"{fails}편은 형식이 안 맞거나 제미나이가 바빠서 뺐어요. 다시 누르면 더 만들어요.")
             elif fails:
                 st.warning("형식 검사를 통과한 글이 없어요. 잠시 뒤 다시 눌러 주세요.")
+            if reasons:
+                st.caption("빠진 이유: " + " / ".join(reasons))
         st.divider()
     st.caption("끊어 읽기는 영어와 우리말을 모두 ' / ' (띄어쓰기-슬래시-띄어쓰기)로 나누고, 덩어리 수를 똑같이 맞춰요.")
     kind = st.radio("무엇을 할까요?", ["📄 글 추가·수정", "🛠 전체 JSON"], horizontal=True)
